@@ -31,6 +31,9 @@ be transmitted. These problems tend to show up late, on the integration rig.
 * **Embedded-friendly C.** C99, no dynamic memory, no dependencies beyond the standard
   library. Range-checked on pack, and decode errors are reported on unpack. Compiles cleanly
   with `-Wall -Wextra -Wconversion -Werror` on gcc and clang.
+* **Revision control for interfaces.** `icdgen diff` compares two ICD revisions, sorts every
+  change into wire-breaking, API-breaking, compatible or documentation-only, and checks that the
+  version bump matches. It can run as a gate on pull requests.
 * **Traceable.** Every requirement in [docs/requirements.md](docs/requirements.md) maps to
   its implementation and to the tests that verify it.
 
@@ -98,11 +101,53 @@ print(msg.latitude, msg.nav_mode.name)
 The full output for the demo ICD is committed in [`examples/generated/`](examples/generated/).
 The [rendered ICD](examples/generated/docs/demo_avionics.md) shows the generated document.
 
+## Comparing revisions: `icdgen diff`
+
+ICDs change all the time during development, and the question integrators keep asking is: *does
+this change break the other side?* `icdgen diff` answers it:
+
+```bash
+icdgen diff examples/demo_avionics.yaml examples/revisions/demo_avionics_2.0.0.yaml
+```
+
+```
+ICD demo_avionics: 1.0.0 (demo_avionics.yaml) -> 2.0.0 (demo_avionics_2.0.0.yaml)
+Summary: 3 BREAKING (wire), 2 BREAKING (API), 2 compatible, 1 documentation
+Required version bump: major
+
+BREAKING (wire)  AirData.mach: range 0..1 -> 0..1.2 widened; old receivers will reject the new values
+BREAKING (wire)  NavPosition.ground_speed: LSB changed 0.5 -> 1; the same raw value now decodes to a different value
+BREAKING (wire)  NavPosition.nav_mode: enumerator SBAS = 5 added; receivers built on the old revision will report it as an invalid value
+BREAKING (API)   AirData.status: enumerator FUNCTIONAL_TEST renamed to TEST (value 2)
+BREAKING (API)   EngineStatus.exhaust_gas_temp: field renamed from 'egt'
+compatible       AirData.pitot_heat_on: field added in previously spare bit 58
+compatible       FuelQuantity: message 0x220 added (4 bytes, 3 fields)
+documentation    EngineStatus.n1: description changed
+```
+
+| Level | Meaning | Version bump |
+|---|---|---|
+| **wire** | A sender on one revision and a receiver on the other disagree on the bytes or their meaning | major |
+| **API** | Bytes unchanged, but generated code is renamed (fields, messages, enumerators) | major |
+| **compatible** | New messages, or new fields in previously spare bits | minor |
+| **documentation** | Descriptions only | patch |
+
+Useful options:
+
+* `-f markdown -o report.md`: a report ready for a pull request, a release note or a
+  change board ([example](examples/revisions/diff_1.0.0_to_2.0.0.md)).
+* `--fail-on wire`: exit with status 1 if anything wire-breaking changed.
+* `--check-version`: exit with status 1 if the `icd.version` bump is too small for the changes.
+* Either argument can be a git reference: `icdgen diff v1.0.0:icd/system.yaml icd/system.yaml`.
+
+The [ICD review workflow](.github/workflows/icd-review.yml) runs this on every pull request
+that touches the ICD and publishes the report in the job summary.
+
 ## Repository layout
 
 ```
 src/icdgen/          the tool: model, validator, generators, CLI
-examples/            demo ICD, its generated output, and a C usage example
+examples/            demo ICD, its generated output, a C usage example and a 2.0.0 revision
 docs/                format reference and requirements with traceability
 tests/               validator tests, C <-> Python round-trip and fuzz tests
 ```
@@ -110,7 +155,7 @@ tests/               validator tests, C <-> Python round-trip and fuzz tests
 ## Roadmap
 
 - [x] **v0.1:** YAML format, validator, C / Python / Markdown generators, round-trip tests, CI
-- [ ] **v0.2:** ICD diff (`icdgen diff rev_b.yaml rev_c.yaml`): what changed between revisions and whether it breaks compatibility
+- [x] **v0.2:** `icdgen diff`: classified change reports, semantic-version check, git references, PR workflow
 - [ ] **v0.3:** ARINC 429 label profile (label, SDI, SSM, parity), little-endian layouts
 - [ ] **v0.4:** Wireshark Lua dissector generator, CSV/telemetry decoding helper
 - [ ] HTML export and ICD-wide consistency report

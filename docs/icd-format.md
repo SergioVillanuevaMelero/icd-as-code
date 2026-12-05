@@ -68,3 +68,20 @@ For an ICD `my_system` with message `AirData`:
 Scaled fields are `double`/`float`; unscaled integers use the smallest fitting `intN_t`/`uintN_t`.
 Compile C with floating-point contraction disabled (`-std=c99` or `-ffp-contract=off`) to keep
 results bit-identical with Python.
+
+## Revision comparison (`icdgen diff`)
+
+| Change | Level |
+|---|---|
+| Message removed, ID or size changed | wire |
+| Field removed, moved, resized or type changed | wire |
+| LSB, bias or unit changed | wire |
+| Range widened, narrowed or shifted | wire |
+| Enumerator added, removed or value changed | wire |
+| Field added in bits that were used before | wire |
+| Message, field or enumerator renamed; ICD name changed | API |
+| Message added; field added in previously spare bits | compatible |
+| Description changed | documentation |
+
+Adding an enumerator counts as wire-breaking because receivers generated from the old revision
+report an unknown value as `ERR_ENUM`.

@@ -39,3 +39,15 @@ linked back to the rule that raised it.
 | REQ-GEN-004 | Generated C and Python shall produce identical bytes for identical engineering values and decode identically. | both generators | `test_pack_bytes_identical_and_unpack_values_identical` |
 | REQ-GEN-005 | The tool shall generate a Markdown description of every message, including scaling, ranges and a bit layout. | `gen_docs` | `test_committed_example_output_is_up_to_date` |
 | REQ-GEN-006 | Quantisation error introduced by pack/unpack shall not exceed half an LSB. | round-half-up encoding | `test_pack_bytes_identical_and_unpack_values_identical` |
+
+## Revision comparison
+
+| ID | Requirement | Implementation | Verification |
+|---|---|---|---|
+| REQ-DIFF-001 | The tool shall compare two valid ICD revisions and list every change with its location. | `diff.diff_icds` | `test_diff.py::test_single_change_classification` |
+| REQ-DIFF-002 | Each change shall be classified as wire-breaking, API-breaking, compatible or documentation-only. | `diff._diff_*` | `test_single_change_classification`, `test_example_revision_diff` |
+| REQ-DIFF-003 | Messages shall be matched by ID, then by name, so that ID changes are reported as such and not as remove + add. | `diff.diff_icds` | `test_message_added_is_compatible_and_id_change_is_detected_by_name` |
+| REQ-DIFF-004 | Renamed fields (same position, width, type) and enumerators (same value) shall be reported as renames. | `diff._diff_fields`, `diff._diff_enum` | `test_single_change_classification[...renamed...]` |
+| REQ-DIFF-005 | A field added only in bits that were spare in the old revision shall be classified as compatible. | `diff._diff_fields` | `test_field_added_in_spare_bits_is_compatible`, `test_field_moved_into_used_bits_is_wire_breaking` |
+| REQ-DIFF-006 | The tool shall work out the required semantic-version bump and, on request, fail when the declared bump is smaller. | `DiffResult.version_note`, `--check-version` | `test_version_bump_check`, `test_cli_fail_on_and_check_version` |
+| REQ-DIFF-007 | Reports shall be available as text and Markdown; either input may be a git `REF:PATH`. | `diff.format_*`, `cli.load_spec` | `test_committed_example_report_is_up_to_date`, `test_git_ref_input` |

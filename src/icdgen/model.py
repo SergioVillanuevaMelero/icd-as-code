@@ -203,6 +203,9 @@ def _parse_field(d: Any, where: str, next_bit: int) -> Field:
         for k, v in raw_values.items():
             if k == "__line__":
                 continue
+            if isinstance(k, bool):
+                raise IcdError(f"{where}: an enumerator name was read by YAML as the boolean {k} "
+                               "(YAML treats ON/OFF/YES/NO as booleans) - put it in quotes, e.g. 'ON'")
             values[_str(k, f"{where}.values")] = _int(v, f"{where}.values.{k}")
     elif "values" in d:
         raise IcdError(f"{where}: 'values' is only allowed for enum fields")

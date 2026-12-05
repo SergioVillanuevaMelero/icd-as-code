@@ -1,0 +1,36 @@
+# On every pull request that touches the ICD, compare it with the target branch,
+# publish the classified change report in the job summary, and fail if the ICD
+# version was not bumped enough for the changes made.
+name: ICD review
+
+on:
+  pull_request:
+    paths:
+      - "examples/demo_avionics.yaml"
+
+jobs:
+  icd-diff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: pip install -e .
+
+      - name: Compare ICD with the target branch
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          icdgen diff "origin/${BASE_REF}:examples/demo_avionics.yaml" examples/demo_avionics.yaml \
+            --format markdown --output icd-diff.md --check-version
+
+      - name: Publish report
+        if: always()
+        run: |
+          if [ -f icd-diff.md ]; then cat icd-diff.md >> "$GITHUB_STEP_SUMMARY"; fi

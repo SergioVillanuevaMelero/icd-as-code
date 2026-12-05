@@ -131,3 +131,8 @@ def test_v010_bad_scale():
 def test_structural_errors_raise(text, fragment):
     with pytest.raises(IcdError, match=fragment):
         parse_icd(text)
+
+
+def test_yaml_boolean_enumerator_gets_a_helpful_error():
+    with pytest.raises(IcdError, match="put it in quotes"):
+        parse_icd(icd_with("- {name: e, type: enum, bits: 1, values: {OFF: 0, ON: 1}}"))

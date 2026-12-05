@@ -4,7 +4,7 @@ Define avionics/embedded message interfaces once in YAML, validate them,
 and generate C, Python and Markdown artefacts from that single source.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from .errors import IcdError
 from .model import Field, Icd, Message, load_icd, parse_icd
