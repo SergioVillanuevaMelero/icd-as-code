@@ -1,0 +1,155 @@
+# Demo ICD for a fictional small-aircraft avionics bus.
+# All messages and scalings are invented for illustration only.
+
+icd:
+  name: demo_avionics
+  version: "1.0.0"
+  description: >
+    Example interface between a fictional air data computer, navigation unit
+    and engine monitor. Used to exercise every feature of icdgen v0.1.
+
+messages:
+  - name: AirData
+    id: 0x101
+    size: 8
+    description: Air data parameters, transmitted at 20 Hz.
+    fields:
+      - name: pressure_altitude
+        type: signed
+        bits: 18
+        scale: 0.5
+        unit: ft
+        min: -1000
+        max: 50000
+        description: Pressure altitude referenced to 1013.25 hPa.
+      - name: calibrated_airspeed
+        type: unsigned
+        bits: 14
+        scale: 0.0625
+        unit: kt
+        min: 0
+        max: 450
+        description: Calibrated airspeed.
+      - name: mach
+        type: unsigned
+        bits: 12
+        scale: 0.001
+        unit: "-"
+        min: 0
+        max: 1.0
+        description: Mach number.
+      - name: static_air_temp
+        type: signed
+        bits: 10
+        scale: 0.25
+        unit: degC
+        min: -80
+        max: 60
+        description: Static air temperature.
+      - name: status
+        type: enum
+        bits: 2
+        values:
+          NORMAL: 0
+          NO_COMPUTED_DATA: 1
+          FUNCTIONAL_TEST: 2
+          FAILURE_WARNING: 3
+        description: Sign/status matrix style health indication.
+      - name: altitude_valid
+        type: bool
+      - name: airspeed_valid
+        type: bool
+
+  - name: NavPosition
+    id: 0x102
+    size: 12
+    description: Navigation solution, transmitted at 10 Hz.
+    fields:
+      - name: latitude
+        type: signed
+        bits: 32
+        scale: 180/2**31        # BNR-style scaling: expressions are allowed
+        unit: deg
+        min: -90
+        max: 90
+        description: WGS-84 latitude, positive north.
+      - name: longitude
+        type: signed
+        bits: 32
+        scale: 180/2**31
+        unit: deg
+        min: -180
+        max: 180 - 180/2**31    # +180 itself is not representable
+        description: WGS-84 longitude, positive east.
+      - name: ground_speed
+        type: unsigned
+        bits: 12
+        scale: 0.5
+        unit: kt
+        min: 0
+        max: 2000
+      - name: true_track
+        type: unsigned
+        bits: 12
+        scale: 360/2**12
+        unit: deg
+        min: 0
+        max: 360 - 360/2**12
+        description: True track angle.
+      - name: nav_mode
+        type: enum
+        bits: 3
+        values:
+          NONE: 0
+          GPS: 1
+          IRS: 2
+          GPS_IRS: 3
+          DEAD_RECKONING: 4
+      - name: position_valid
+        type: bool
+
+  - name: EngineStatus
+    id: 0x210
+    size: 6
+    description: Engine monitoring data, one message per engine at 5 Hz.
+    fields:
+      - name: engine_index
+        type: unsigned
+        bits: 2
+        unit: "-"
+        min: 1
+        max: 2
+        description: Engine number (1 = left, 2 = right).
+      - name: n1
+        type: unsigned
+        bits: 11
+        scale: 0.1
+        unit: "%"
+        min: 0
+        max: 120
+        description: Fan speed.
+      - name: egt
+        type: unsigned
+        bits: 11
+        unit: degC
+        min: 0
+        max: 1200
+        description: Exhaust gas temperature.
+      - name: oil_temp
+        type: unsigned
+        bits: 8
+        bias: -50               # raw 0 = -50 degC
+        unit: degC
+        min: -50
+        max: 200
+      - name: fuel_flow
+        type: unsigned
+        bits: 12
+        scale: 4
+        unit: kg/h
+        min: 0
+        max: 16000
+      - name: running
+        type: bool
+      - name: fire_warning
+        type: bool
