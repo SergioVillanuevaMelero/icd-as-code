@@ -19,6 +19,8 @@ def _type_cell(f: Field) -> str:
         return "enum"
     if f.type == "bool":
         return "bool"
+    if f.type == "bcd":
+        return f"BCD ({f.bcd_digits} digits)"
     return "uint" if f.type == "unsigned" else "int (2's compl.)"
 
 
@@ -39,11 +41,41 @@ def _scaling_cell(f: Field) -> str:
     return s
 
 
+def _layout_name(owner: str | None) -> str:
+    return "*spare*" if owner is None else f"`{owner}`"
+
+
+def _arinc_layout(m: Message) -> list[str]:
+    owner = m.occupied()
+    rows = ["| ARINC bits | Content |", "|---|---|"]
+    bit = 31
+    while bit >= 0:
+        name = owner.get(bit)
+        low = bit
+        while low - 1 >= 0 and owner.get(low - 1) == name:
+            low -= 1
+        span = f"{bit + 1}" if low == bit else f"{bit + 1}–{low + 1}"
+        content = _layout_name(name)
+        if name == "label":
+            content += f" {m.label_octal} (octal)"
+            if m.label_encoding == "reversed":
+                content += ", bit 1 = label MSB"
+        elif name == "sdi" and isinstance(m.sdi, int):
+            content += f" = {m.sdi} (fixed)"
+        elif name == "parity":
+            content += " (odd)"
+        rows.append(f"| {span} | {content} |")
+        bit = low - 1
+    return rows
+
+
 def _layout(m: Message) -> list[str]:
-    owner: dict[int, str] = {}
-    for f in m.fields:
-        for b in range(f.start_bit, f.end_bit + 1):
-            owner[b] = f.name
+    if m.is_arinc429:
+        return _arinc_layout(m)
+    owner = m.occupied()
+    grid: dict[tuple[int, int], str | None] = {}
+    for k in range(m.size_bits):
+        grid[m.position(k)] = owner.get(k)
     rows = [
         "| Byte | 7 (MSB) | 6 | 5 | 4 | 3 | 2 | 1 | 0 (LSB) |",
         "|---:|---|---|---|---|---|---|---|---|",
@@ -51,17 +83,24 @@ def _layout(m: Message) -> list[str]:
     for byte in range(m.size):
         cells = []
         prev = None
-        for i in range(8):
-            name = owner.get(byte * 8 + i)
-            if name is None:
-                cells.append("*spare*")
-            elif name == prev:
-                cells.append("·")
-            else:
-                cells.append(f"`{name}`")
+        for pos in range(7, -1, -1):
+            name = grid[(byte, pos)]
+            cells.append("·" if name is not None and name == prev else _layout_name(name))
             prev = name
         rows.append(f"| {byte} | " + " | ".join(cells) + " |")
     return rows
+
+
+def _bit_cell(m: Message, f: Field) -> str:
+    offset = 1 if m.is_arinc429 else 0
+    lo, hi = f.start_bit + offset, f.end_bit + offset
+    return str(lo) if lo == hi else f"{lo}..{hi}"
+
+
+def _layout_kind(m: Message) -> str:
+    if m.is_arinc429:
+        return f"ARINC 429, label {m.label_octal}"
+    return "little-endian" if m.byte_order == "little" else "big-endian"
 
 
 def generate_markdown(icd: Icd) -> str:
@@ -74,39 +113,49 @@ def generate_markdown(icd: Icd) -> str:
     if icd.description:
         out += [icd.description, ""]
     out += [
-        "Bit numbering: each message is a big-endian bit stream. Bit 0 is the MSB of byte 0; "
-        "multi-bit values are stored MSB first. Engineering value = raw × LSB + bias.",
+        "Bit numbering: big-endian messages are MSB-first bit streams (bit 0 = MSB of byte 0, "
+        "fields stored MSB first). Little-endian messages follow the Intel convention (bit 0 = LSB of "
+        "byte 0, start bit = field LSB, fields stored LSB first). ARINC 429 words use ARINC bit "
+        "numbers 1–32. Engineering value = raw × LSB + bias.",
         "",
         "## Messages",
         "",
-        "| Message | ID | Size (bytes) | Fields | Description |",
-        "|---|---|---:|---:|---|",
+        "| Message | ID | Size (bytes) | Layout | Fields | Description |",
+        "|---|---|---:|---|---:|---|",
     ]
     for m in icd.messages:
         anchor = m.name.lower()
-        out.append(f"| [{m.name}](#{anchor}) | 0x{m.id:X} | {m.size} | {len(m.fields)} | "
+        out.append(f"| [{m.name}](#{anchor}) | 0x{m.id:X} | {m.size} | {_layout_kind(m)} | {len(m.fields)} | "
                    f"{_esc(m.description)} |")
     for m in icd.messages:
-        used = sum(f.bits for f in m.fields)
+        used = len(m.occupied())
         out += [
             "",
             f"## {m.name}",
             "",
-            f"**ID** 0x{m.id:X} · **Size** {m.size} bytes · **Spare bits** {m.size_bits - used}",
+            f"**ID** 0x{m.id:X} · **Size** {m.size} bytes · **Layout** {_layout_kind(m)} · "
+            f"**Spare bits** {m.size_bits - used}",
             "",
         ]
+        if m.is_arinc429:
+            sdi = f"fixed to {m.sdi}" if isinstance(m.sdi, int) else ("`sdi` field" if m.sdi == "field"
+                                                                      else "used for data")
+            out += [f"**Label** {m.label_octal} (octal) · **SDI** {sdi} · **SSM** {m.ssm_type.upper()} "
+                    "· **Parity** odd (bit 32)", ""]
         if m.description:
             out += [m.description, ""]
+        bits_header = "ARINC bits" if m.is_arinc429 else "Bits"
         out += [
-            "| Field | Bits | Width | Type | Unit | Scaling | Range / values | Description |",
+            f"| Field | {bits_header} | Width | Type | Unit | Scaling | Range / values | Description |",
             "|---|---|---:|---|---|---|---|---|",
         ]
         for f in m.fields:
             unit = f.unit if f.unit and f.unit != "-" else "—"
             out.append(
-                f"| `{f.name}` | {f.start_bit}..{f.end_bit} | {f.bits} | {_type_cell(f)} | {_esc(unit)} | "
+                f"| `{f.name}` | {_bit_cell(m, f)} | {f.bits} | {_type_cell(f)} | {_esc(unit)} | "
                 f"{_scaling_cell(f)} | {_range_cell(f)} | {_esc(f.description)} |"
             )
-        out += ["", "<details><summary>Bit layout</summary>", ""] + _layout(m) + ["", "</details>"]
+        summary = "Word layout" if m.is_arinc429 else "Bit layout"
+        out += ["", f"<details><summary>{summary}</summary>", ""] + _layout(m) + ["", "</details>"]
     out.append("")
     return "\n".join(out)

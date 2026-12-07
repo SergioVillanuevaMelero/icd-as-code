@@ -1,6 +1,6 @@
 """C <-> Python round-trip tests (REQ-GEN-004).
 
-For every message of the example ICD, the same engineering values are packed
+For every message of every example ICD, the same engineering values are packed
 by the generated C code and by the generated Python module; the bytes must be
 identical, and both decoders must return identical values.
 """
@@ -14,7 +14,9 @@ import pytest
 
 from icdgen.model import Field, Message
 
-STATUS_OK, STATUS_RANGE, STATUS_ENUM = 0, -3, -4
+from conftest import ALL_MESSAGES, message_id
+
+STATUS_OK, STATUS_RANGE, STATUS_ENUM, STATUS_LABEL, STATUS_PARITY = 0, -3, -4, -5, -6
 
 
 def run(exe, *args: str) -> list[str]:
@@ -68,14 +70,18 @@ def py_message(py, m: Message, values: list):
     return cls(**kwargs)
 
 
-@pytest.fixture(params=["AirData", "NavPosition", "EngineStatus"])
-def message(request, example_icd) -> Message:
-    return next(m for m in example_icd.messages if m.name == request.param)
+@pytest.fixture(params=ALL_MESSAGES, ids=message_id)
+def case(request, build):
+    path, name = request.param
+    built = build(path)
+    message = next(m for m in built["icd"].messages if m.name == name)
+    return built, message
 
 
-def test_pack_bytes_identical_and_unpack_values_identical(generated, message):
+def test_pack_bytes_identical_and_unpack_values_identical(case):
+    built, message = case
     rng = random.Random(f"roundtrip-{message.name}")
-    exe, py = generated["exe"], generated["py"]
+    exe, py = built["exe"], built["py"]
     for values in vectors(message, rng):
         status, c_hex = run(exe, "pack", message.name, *[to_arg(f, v) for f, v in zip(message.fields, values)])
         assert int(status) == STATUS_OK, values
@@ -93,22 +99,36 @@ def test_pack_bytes_identical_and_unpack_values_identical(generated, message):
                 assert abs(getattr(decoded, f.name) - original) <= f.scale / 2 * (1 + 1e-9)
 
 
-def test_random_bytes_decode_identically(generated, message):
+def _random_frame(py, message: Message, rng: random.Random, fix_frame: bool) -> bytes:
+    data = bytearray(rng.getrandbits(8) for _ in range(message.size))
+    if fix_frame:  # keep label/SDI and parity right so that field checks get exercised
+        put = py._put_bits_le if message.byte_order == "little" else py._put_bits_be
+        for c in message.constants:
+            put(data, c.start_bit, c.bits, c.value)
+        if message.parity_bit is not None:
+            put(data, message.parity_bit, 1, 0)
+            if not py._odd_parity_ok(data):
+                put(data, message.parity_bit, 1, 1)
+    return bytes(data)
+
+
+def test_random_bytes_decode_identically(case):
     """Arbitrary input bytes (as received from a faulty LRU) decode the same way in C and Python."""
+    built, message = case
     rng = random.Random(f"fuzz-{message.name}")
-    exe, py = generated["exe"], generated["py"]
+    exe, py = built["exe"], built["py"]
     cls = getattr(py, message.name)
-    for _ in range(60):
-        data = bytes(rng.getrandbits(8) for _ in range(message.size))
+    for k in range(80):
+        data = _random_frame(py, message, rng, fix_frame=k % 2 == 0)
         c_out = run(exe, "unpack", message.name, data.hex())
         c_status = int(c_out[0])
         try:
             cls.unpack(data)
             py_ok = True
-        except py.IcdRangeError:
+        except py.IcdValueError:
             py_ok = False
         assert (c_status == STATUS_OK) == py_ok
-        assert c_status in (STATUS_OK, STATUS_RANGE, STATUS_ENUM)
+        assert c_status in (STATUS_OK, STATUS_RANGE, STATUS_ENUM, STATUS_LABEL, STATUS_PARITY)
         lenient = cls.unpack(data, strict=False)
         for f, text in zip(message.fields, c_out[1:]):
             assert from_c(f, text) == getattr(lenient, f.name), f.name

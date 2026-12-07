@@ -1,0 +1,96 @@
+# Demo ARINC 429 ICD: output bus of a fictional air data computer.
+# Label numbers follow common usage; resolutions and ranges are simplified
+# and invented for illustration only.
+
+icd:
+  name: demo_a429
+  version: "1.0.0"
+  description: >
+    Fictional ARINC 429 output bus of an air data computer. Shows BNR, BCD and
+    discrete words, fixed and variable SDI, and odd parity.
+
+messages:
+  - name: PressureAltitude
+    profile: arinc429
+    label: "203"
+    ssm_type: bnr
+    description: Pressure altitude (BNR).
+    fields:
+      - name: altitude
+        type: signed
+        arinc_bits: [13, 29]    # 16 data bits + sign bit 29
+        unit: ft
+        min: -1000
+        max: 50000
+
+  - name: ComputedAirspeed
+    profile: arinc429
+    label: "206"
+    sdi: 1                       # fixed: words with another SDI are rejected
+    ssm_type: bnr
+    description: Computed airspeed (BNR), from the left-side ADC.
+    fields:
+      - name: cas
+        type: signed
+        arinc_bits: [15, 29]
+        scale: 0.0625
+        unit: kt
+        min: 0
+        max: 450
+
+  - name: TotalAirTemperature
+    profile: arinc429
+    label: "211"
+    ssm_type: bnr
+    fields:
+      - name: tat
+        type: signed
+        arinc_bits: [19, 29]
+        scale: 0.25
+        unit: degC
+        min: -80
+        max: 100
+
+  - name: UtcTime
+    profile: arinc429
+    label: "125"
+    ssm_type: bcd
+    description: Coordinated universal time (BCD).
+    fields:
+      - name: tenths_of_minute
+        type: bcd
+        arinc_bits: [13, 16]
+        unit: "-"
+        max: 9
+      - name: minutes
+        type: bcd
+        arinc_bits: [17, 23]
+        unit: min
+        max: 59
+      - name: hours
+        type: bcd
+        arinc_bits: [24, 29]
+        unit: h
+        max: 23
+
+  - name: AdcDiscretes
+    profile: arinc429
+    label: "270"
+    ssm_type: discrete
+    description: Air data computer discrete status word.
+    fields:                      # placed from ARINC bit 11 upwards
+      - name: baro_correction_valid
+        type: bool
+      - name: overspeed_warning
+        type: bool
+      - name: stall_warning
+        type: bool
+      - name: icing_detected
+        type: bool
+      - name: mode
+        type: enum
+        bits: 2
+        values:
+          NORMAL: 0
+          DEGRADED: 1
+          MAINTENANCE: 2

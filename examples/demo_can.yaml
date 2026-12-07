@@ -1,0 +1,76 @@
+# Demo little-endian (Intel / CAN-DBC style) ICD for a fictional battery
+# management system. All messages and scalings are invented for illustration.
+#
+# In little-endian messages, start_bit is the position of the field's LEAST
+# significant bit (bit 0 = LSB of byte 0) and values are stored LSB first.
+
+icd:
+  name: demo_can
+  version: "1.0.0"
+  description: >
+    Fictional CAN interface of a battery management system, using the
+    little-endian (Intel) bit layout common in CAN DBC files.
+
+messages:
+  - name: BatteryStatus
+    id: 0x18FF5001
+    size: 8
+    byte_order: little
+    description: Pack-level status, transmitted at 10 Hz.
+    fields:
+      - name: pack_voltage
+        type: unsigned
+        bits: 16
+        scale: 0.01
+        unit: V
+        min: 0
+        max: 600
+      - name: pack_current
+        type: signed
+        bits: 16
+        scale: 0.1
+        unit: A
+        min: -1000
+        max: 1000
+        description: Positive when discharging.
+      - name: state_of_charge
+        type: unsigned
+        bits: 8
+        scale: 0.5
+        unit: "%"
+        min: 0
+        max: 100
+      - name: max_cell_temp
+        type: signed
+        bits: 8
+        unit: degC
+        min: -40
+        max: 85
+      - name: contactor_closed
+        type: bool
+      - name: fault
+        type: enum
+        bits: 4
+        values:
+          NONE: 0
+          OVERVOLTAGE: 1
+          UNDERVOLTAGE: 2
+          OVERTEMPERATURE: 3
+          ISOLATION: 4
+      - name: firmware_build
+        type: bcd
+        bits: 8
+        start_bit: 56
+        unit: "-"
+        description: Firmware build number (2 BCD digits).
+
+  - name: CellVoltages
+    id: 0x18FF5002
+    size: 8
+    byte_order: little
+    description: Voltages of cells 1-4.
+    fields:
+      - {name: cell_1, type: unsigned, bits: 16, scale: 0.001, unit: V, min: 0, max: 5}
+      - {name: cell_2, type: unsigned, bits: 16, scale: 0.001, unit: V, min: 0, max: 5}
+      - {name: cell_3, type: unsigned, bits: 16, scale: 0.001, unit: V, min: 0, max: 5}
+      - {name: cell_4, type: unsigned, bits: 16, scale: 0.001, unit: V, min: 0, max: 5}

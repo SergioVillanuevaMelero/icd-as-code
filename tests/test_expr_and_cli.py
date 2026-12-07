@@ -8,7 +8,7 @@ from icdgen import IcdError
 from icdgen.cli import main
 from icdgen.expr import eval_number
 
-from conftest import EXAMPLE, ROOT
+from conftest import EXAMPLE, EXAMPLES, ROOT
 
 
 @pytest.mark.parametrize(
@@ -44,14 +44,15 @@ def test_cli_generate_all(tmp_path):
         assert (tmp_path / rel).is_file(), rel
 
 
-def test_committed_example_output_is_up_to_date(tmp_path):
+@pytest.mark.parametrize("example", EXAMPLES, ids=lambda p: p.stem)
+def test_committed_example_output_is_up_to_date(tmp_path, example):
     """examples/generated must match what the current generator produces (REQ-GEN-005)."""
-    assert main(["generate", str(EXAMPLE), "-o", str(tmp_path)]) == 0
+    assert main(["generate", str(example), "-o", str(tmp_path)]) == 0
     committed = ROOT / "examples" / "generated"
     for new in tmp_path.rglob("*.*"):
         rel = new.relative_to(tmp_path)
         old = committed / rel
-        assert old.is_file(), f"missing {rel}: run `icdgen generate examples/demo_avionics.yaml -o examples/generated`"
+        assert old.is_file(), f"missing {rel}: run `icdgen generate {example.relative_to(ROOT)} -o examples/generated`"
         assert old.read_text() == new.read_text(), (
-            f"{rel} is stale: run `icdgen generate examples/demo_avionics.yaml -o examples/generated`"
+            f"{rel} is stale: run `icdgen generate {example.relative_to(ROOT)} -o examples/generated`"
         )

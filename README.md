@@ -23,8 +23,10 @@ be transmitted. These problems tend to show up late, on the integration rig.
 ```
 
 * **Validation before code generation.** Overlapping fields, ranges that don't fit the
-  raw bits, missing units, duplicate IDs: [10 rules](docs/icd-format.md#validation-rules),
-  each with a stable ID.
+  raw bits, missing units, duplicate IDs, ambiguous ARINC labels:
+  [12 rules](docs/icd-format.md#validation-rules), each with a stable ID.
+* **Real bus formats.** Big-endian (Motorola) and little-endian (Intel / CAN DBC) layouts, an
+  **ARINC 429 profile** (label, SDI, SSM and odd parity handled for you), and BCD fields.
 * **Identical behaviour in C and Python.** The test suite packs the same values with both
   generated implementations and requires byte-for-byte identical output. It also fuzzes both
   decoders with random frames.
@@ -101,6 +103,61 @@ print(msg.latitude, msg.nav_mode.name)
 The full output for the demo ICD is committed in [`examples/generated/`](examples/generated/).
 The [rendered ICD](examples/generated/docs/demo_avionics.md) shows the generated document.
 
+## ARINC 429
+
+Declare a word with `profile: arinc429` and only describe its data bits. The profile adds
+the label (bits 1–8, bit-reversed as transmitted), the SDI (9–10), the SSM (30–31) and odd
+parity (32):
+
+```yaml
+messages:
+  - name: PressureAltitude
+    profile: arinc429
+    label: "203"              # octal, quoted
+    ssm_type: bnr             # bnr | bcd | discrete -> generated SSM enum
+    # sdi: 1                  # fixed SDI (checked on receive); default: an `sdi` field
+    fields:
+      - name: altitude
+        type: signed
+        arinc_bits: [13, 29]  # ARINC bit numbers; bit 29 is the BNR sign
+        unit: ft
+        min: -1000
+        max: 50000
+```
+
+```c
+demo_a429_pressure_altitude_t alt = { .sdi = 2u, .altitude = 1000,
+                                      .ssm = DEMO_A429_PRESSURE_ALTITUDE_SSM_NORMAL_OPERATION };
+uint32_t word;
+demo_a429_pressure_altitude_pack_word(&alt, &word);   /* word == 0xE03E82C1 */
+```
+
+```python
+alt = PressureAltitude.from_word(0xE03E82C1)          # raises IcdFrameError on wrong label/SDI or parity
+```
+
+The validator checks the data fields against the reserved bits. It also flags two words that
+share a label without fixed, distinct SDIs, because a receiver couldn't tell them apart. The
+generated document includes a word layout:
+
+| ARINC bits | Content |
+|---|---|
+| 32 | `parity` (odd) |
+| 31–30 | `ssm` |
+| 29–13 | `altitude` |
+| 12–11 | *spare* |
+| 10–9 | `sdi` |
+| 8–1 | `label` 203 (octal), bit 1 = label MSB |
+
+See [`examples/demo_a429.yaml`](examples/demo_a429.yaml), which covers BNR, BCD and discrete
+words with fixed and variable SDI.
+
+## Little-endian layouts
+
+`byte_order: little` uses the Intel convention found in CAN DBC files. `start_bit` is the
+field's least significant bit, bit 0 is the LSB of byte 0, and values are stored LSB first.
+See [`examples/demo_can.yaml`](examples/demo_can.yaml).
+
 ## Comparing revisions: `icdgen diff`
 
 ICDs change all the time during development, and the question integrators keep asking is: *does
@@ -147,7 +204,7 @@ that touches the ICD and publishes the report in the job summary.
 
 ```
 src/icdgen/          the tool: model, validator, generators, CLI
-examples/            demo ICD, its generated output, a C usage example and a 2.0.0 revision
+examples/            demo ICDs (big-endian, ARINC 429, CAN), generated output, a revision for diff
 docs/                format reference and requirements with traceability
 tests/               validator tests, C <-> Python round-trip and fuzz tests
 ```
@@ -156,7 +213,7 @@ tests/               validator tests, C <-> Python round-trip and fuzz tests
 
 - [x] **v0.1:** YAML format, validator, C / Python / Markdown generators, round-trip tests, CI
 - [x] **v0.2:** `icdgen diff`: classified change reports, semantic-version check, git references, PR workflow
-- [ ] **v0.3:** ARINC 429 label profile (label, SDI, SSM, parity), little-endian layouts
+- [x] **v0.3:** ARINC 429 profile (label, SDI, SSM, parity), little-endian layouts, BCD fields
 - [ ] **v0.4:** Wireshark Lua dissector generator, CSV/telemetry decoding helper
 - [ ] HTML export and ICD-wide consistency report
 

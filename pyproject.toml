@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "icdgen"
-version = "0.2.0"
+version = "0.3.0"
 description = "Interface Control Documents as code: validate ICDs and generate C, Python and docs"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Sergio Villanueva Melero" }]
 requires-python = ">=3.10"
 dependencies = ["PyYAML>=6.0"]
-keywords = ["icd", "avionics", "interface control document", "code generation", "systems integration"]
+keywords = ["icd", "avionics", "arinc 429", "can", "interface control document", "code generation", "systems integration"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",

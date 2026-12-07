@@ -103,10 +103,8 @@ def _fmt(x: float) -> str:
     return f"{x:.10g}"
 
 
-def _bits(f: Field) -> str:
-    if f.bits == 1:
-        return f"bit {f.start_bit}"
-    return f"bits {f.start_bit}..{f.end_bit}"
+def _bits(m: Message, f: Field) -> str:
+    return m.field_bits(f)
 
 
 def _diff_enum(loc: str, old: Field, new: Field) -> list[Change]:
@@ -132,15 +130,15 @@ def _diff_enum(loc: str, old: Field, new: Field) -> list[Change]:
     return changes
 
 
-def _diff_field(msg_name: str, old: Field, new: Field) -> list[Change]:
-    loc = f"{msg_name}.{new.name}"
+def _diff_field(old_msg: Message, new_msg: Message, old: Field, new: Field) -> list[Change]:
+    loc = f"{new_msg.name}.{new.name}"
     changes: list[Change] = []
     if old.type != new.type:
         changes.append(Change("wire", loc, f"type changed {old.type} -> {new.type}"))
         return changes  # remaining comparisons are meaningless across types
     if (old.start_bit, old.bits) != (new.start_bit, new.bits):
-        changes.append(Change("wire", loc, f"moved/resized from {_bits(old)} ({old.bits} bits) "
-                                           f"to {_bits(new)} ({new.bits} bits)"))
+        changes.append(Change("wire", loc, f"moved/resized from {_bits(old_msg, old)} ({old.bits} bits) "
+                                           f"to {_bits(new_msg, new)} ({new.bits} bits)"))
     if new.type == "enum":
         changes += _diff_enum(loc, old, new)
     elif new.is_numeric:
@@ -183,25 +181,25 @@ def _diff_fields(old_msg: Message, new_msg: Message) -> list[Change]:
                    if (f.start_bit, f.bits, f.type) == (of.start_bit, of.bits, of.type)), None)
         if nf is not None:
             changes.append(Change("api", f"{name}.{nf.name}", f"field renamed from '{of.name}'"))
-            changes += _diff_field(name, of, nf)
+            changes += _diff_field(old_msg, new_msg, of, nf)
             only_old.remove(of)
             only_new.remove(nf)
 
     for f in new_msg.fields:
         if f.name in old_fields:
-            changes += _diff_field(name, old_fields[f.name], f)
+            changes += _diff_field(old_msg, new_msg, old_fields[f.name], f)
 
     for of in only_old:
-        changes.append(Change("wire", f"{name}.{of.name}", f"field removed ({_bits(of)})"))
+        changes.append(Change("wire", f"{name}.{of.name}", f"field removed ({_bits(old_msg, of)})"))
 
-    old_used = {b for f in old_msg.fields for b in range(f.start_bit, f.end_bit + 1)}
+    old_used = set(old_msg.occupied())
     for nf in only_new:
         if old_used.isdisjoint(range(nf.start_bit, nf.end_bit + 1)):
             changes.append(Change("compatible", f"{name}.{nf.name}",
-                                  f"field added in previously spare {_bits(nf)}"))
+                                  f"field added in previously spare {_bits(new_msg, nf)}"))
         else:
             changes.append(Change("wire", f"{name}.{nf.name}",
-                                  f"field added at {_bits(nf)}, which were used in the old revision"))
+                                  f"field added at {_bits(new_msg, nf)}, which were used in the old revision"))
     return changes
 
 
@@ -209,7 +207,23 @@ def _diff_message(old: Message, new: Message) -> list[Change]:
     changes: list[Change] = []
     if old.name != new.name:
         changes.append(Change("api", new.name, f"message renamed from '{old.name}'"))
-    if old.id != new.id:
+    if old.byte_order != new.byte_order:
+        changes.append(Change("wire", new.name, f"byte order changed {old.byte_order} -> {new.byte_order}"))
+    if old.profile != new.profile:
+        changes.append(Change("wire", new.name, f"profile changed {old.profile or 'none'} -> "
+                                                f"{new.profile or 'none'}"))
+    elif new.is_arinc429:
+        if old.label != new.label:
+            changes.append(Change("wire", new.name, f"ARINC label changed {old.label_octal} -> {new.label_octal}"))
+        if old.label_encoding != new.label_encoding:
+            changes.append(Change("wire", new.name, f"label encoding changed {old.label_encoding} -> "
+                                                    f"{new.label_encoding}"))
+        if old.sdi != new.sdi:
+            changes.append(Change("wire", new.name, f"SDI changed {old.sdi} -> {new.sdi}"))
+        if old.ssm_type != new.ssm_type:
+            changes.append(Change("wire", new.name, f"SSM type changed {old.ssm_type} -> {new.ssm_type}"))
+    derived_id = old.id_auto and new.id_auto and new.is_arinc429 and old.is_arinc429
+    if old.id != new.id and not derived_id:
         changes.append(Change("wire", new.name, f"ID changed 0x{old.id:X} -> 0x{new.id:X}"))
     if old.size != new.size:
         changes.append(Change("wire", new.name, f"size changed {old.size} -> {new.size} bytes"))

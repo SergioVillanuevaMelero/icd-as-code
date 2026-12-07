@@ -4,7 +4,8 @@ The generated code
   * uses only <stdbool.h>, <stddef.h>, <stdint.h>, <math.h> and <string.h>,
   * performs no dynamic allocation,
   * checks every engineering value against its declared range before packing,
-  * reports out-of-range or unknown enum values found while unpacking.
+  * reports out-of-range values, unknown enumerators, invalid BCD digits,
+    label/SDI mismatches and parity errors found while unpacking.
 
 Floating-point note: compile with contraction disabled (``-std=c99`` does
 this in GCC, or pass ``-ffp-contract=off``) so that results are bit-identical
@@ -75,7 +76,7 @@ def _member_type(n: _Names, m: Message, f: Field) -> str:
     return _c_int_type(f)
 
 
-def _field_comment(f: Field) -> str:
+def _field_comment(m: Message, f: Field) -> str:
     parts = []
     if f.unit and f.unit != "-":
         parts.append(f"[{f.unit}]")
@@ -85,8 +86,14 @@ def _field_comment(f: Field) -> str:
         parts.append(f"range {f.phys_min:.10g} .. {f.phys_max:.10g}")
         if f.is_scaled:
             parts.append(f"LSB {f.scale:.10g}")
-    parts.append(f"bits {f.start_bit}..{f.end_bit}")
+        if f.type == "bcd":
+            parts.append(f"BCD, {f.bcd_digits} digits")
+    parts.append(m.field_bits(f))
     return ". ".join(parts).replace("*/", "* /")
+
+
+def _uses(icd: Icd, predicate) -> bool:
+    return any(predicate(m, f) for m in icd.messages for f in m.fields)
 
 
 def generate_header(icd: Icd) -> str:
@@ -112,8 +119,10 @@ def generate_header(icd: Icd) -> str:
         f"    {n.code('OK')} = 0,",
         f"    {n.code('ERR_NULL')} = -1,   /* NULL pointer argument */",
         f"    {n.code('ERR_LENGTH')} = -2, /* buffer shorter than the message size */",
-        f"    {n.code('ERR_RANGE')} = -3,  /* value outside its declared range */",
-        f"    {n.code('ERR_ENUM')} = -4    /* value is not a declared enumerator */",
+        f"    {n.code('ERR_RANGE')} = -3,  /* value outside its declared range, or invalid BCD digit */",
+        f"    {n.code('ERR_ENUM')} = -4,   /* value is not a declared enumerator */",
+        f"    {n.code('ERR_LABEL')} = -5,  /* ARINC 429 label or fixed SDI does not match */",
+        f"    {n.code('ERR_PARITY')} = -6  /* parity check failed */",
         f"}} {n.status};",
     ]
     for m in icd.messages:
@@ -121,6 +130,12 @@ def generate_header(icd: Icd) -> str:
         out += ["", f"/* ---- {m.name} " + "-" * max(4, 66 - len(m.name)) + " */"]
         if m.description:
             out.append(f"/* {m.description.replace('*/', '* /')} */")
+        if m.is_arinc429:
+            sdi = f"SDI {m.sdi}" if isinstance(m.sdi, int) else f"SDI as {m.sdi}"
+            out.append(f"/* ARINC 429 label {m.label_octal} (octal), {sdi}, SSM {m.ssm_type.upper()}, odd parity. */")
+            out.append(f"#define {mm}_LABEL 0{m.label_octal}u")
+        elif m.byte_order == "little":
+            out.append("/* Little-endian (Intel) bit layout. */")
         out += [
             f"#define {mm}_ID 0x{m.id:X}u",
             f"#define {mm}_SIZE {m.size}u",
@@ -136,28 +151,36 @@ def generate_header(icd: Icd) -> str:
             out.append(f"}} {n.enum_type(m, f)};")
         out.append("typedef struct {")
         for f in m.fields:
-            out.append(f"    {_member_type(n, m, f)} {f.name}; /**< {_field_comment(f)} */")
+            out.append(f"    {_member_type(n, m, f)} {f.name}; /**< {_field_comment(m, f)} */")
         out.append(f"}} {n.msg(m)}_t;")
         out += [
             "",
             f"/* Encode *msg into buf[0..{mm}_SIZE-1]. Spare bits are written as 0. */",
             f"{n.status} {n.msg(m)}_pack(const {n.msg(m)}_t *msg, uint8_t *buf, size_t len);",
-            "/* Decode buf into *msg. All fields are decoded even if one is out of range;",
-            f" * the first problem found is returned ({n.code('ERR_RANGE')} / {n.code('ERR_ENUM')}). */",
+            "/* Decode buf into *msg. All fields are decoded even if a check fails;",
+            " * the first problem found is returned. */",
             f"{n.status} {n.msg(m)}_unpack(const uint8_t *buf, size_t len, {n.msg(m)}_t *msg);",
         ]
+        if m.is_arinc429:
+            out += [
+                "/* Same as pack/unpack, on the 32-bit word (ARINC bit n = bit n-1 of the word). */",
+                f"{n.status} {n.msg(m)}_pack_word(const {n.msg(m)}_t *msg, uint32_t *word);",
+                f"{n.status} {n.msg(m)}_unpack_word(uint32_t word, {n.msg(m)}_t *msg);",
+            ]
     out += ["", "#ifdef __cplusplus", "}", "#endif", "", f"#endif /* {guard} */", ""]
     return "\n".join(out)
 
 
-_HELPERS = """\
+_MASK = """\
 static uint64_t icd_mask(uint32_t len)
 {
     return (len >= 64u) ? UINT64_MAX : ((UINT64_C(1) << len) - 1u);
 }
+"""
 
-/* Write the low `len` bits of `value` MSB-first starting at bit `start`. */
-static void icd_put_bits(uint8_t *buf, uint32_t start, uint32_t len, uint64_t value)
+_BIG_ENDIAN = """
+/* Big-endian bit stream: bit 0 = MSB of byte 0. Values are stored MSB first. */
+static void icd_put_bits_be(uint8_t *buf, uint32_t start, uint32_t len, uint64_t value)
 {
     uint32_t i;
     for (i = 0u; i < len; ++i) {
@@ -171,13 +194,41 @@ static void icd_put_bits(uint8_t *buf, uint32_t start, uint32_t len, uint64_t va
     }
 }
 
-static uint64_t icd_get_bits(const uint8_t *buf, uint32_t start, uint32_t len)
+static uint64_t icd_get_bits_be(const uint8_t *buf, uint32_t start, uint32_t len)
 {
     uint64_t value = 0u;
     uint32_t i;
     for (i = 0u; i < len; ++i) {
         const uint32_t bit = start + i;
         value = (value << 1) | (uint64_t)((buf[bit >> 3] >> (7u - (bit & 7u))) & 1u);
+    }
+    return value;
+}
+"""
+
+_LITTLE_ENDIAN = """
+/* Little-endian (Intel) bit stream: bit 0 = LSB of byte 0. Values are stored LSB first. */
+static void icd_put_bits_le(uint8_t *buf, uint32_t start, uint32_t len, uint64_t value)
+{
+    uint32_t i;
+    for (i = 0u; i < len; ++i) {
+        const uint32_t bit = start + i;
+        const uint8_t mask = (uint8_t)(1u << (bit & 7u));
+        if (((value >> i) & 1u) != 0u) {
+            buf[bit >> 3] = (uint8_t)(buf[bit >> 3] | mask);
+        } else {
+            buf[bit >> 3] = (uint8_t)(buf[bit >> 3] & (uint8_t)~mask);
+        }
+    }
+}
+
+static uint64_t icd_get_bits_le(const uint8_t *buf, uint32_t start, uint32_t len)
+{
+    uint64_t value = 0u;
+    uint32_t i;
+    for (i = len; i > 0u; --i) {
+        const uint32_t bit = start + i - 1u;
+        value = (value << 1) | (uint64_t)((buf[bit >> 3] >> (bit & 7u)) & 1u);
     }
     return value;
 }
@@ -196,6 +247,57 @@ static int64_t icd_sign_extend(uint64_t raw, uint32_t len)
 }
 """
 
+_BCD = """
+/* Binary-coded decimal: one decimal digit per 4 bits, least significant digit lowest. */
+static uint64_t icd_bcd_encode(uint64_t n)
+{
+    uint64_t raw = 0u;
+    uint32_t shift = 0u;
+    while (n != 0u) {
+        raw |= (n % 10u) << shift;
+        n /= 10u;
+        shift += 4u;
+    }
+    return raw;
+}
+
+static uint64_t icd_bcd_decode(uint64_t raw, uint32_t digits, bool *ok)
+{
+    uint64_t n = 0u;
+    uint64_t weight = 1u;
+    uint32_t i;
+    for (i = 0u; i < digits; ++i) {
+        const uint64_t digit = (raw >> (4u * i)) & 0xFu;
+        if (digit > 9u) {
+            *ok = false;
+        }
+        n += digit * weight;
+        weight *= 10u;
+    }
+    return n;
+}
+"""
+
+_PARITY = """
+static uint32_t icd_count_ones(const uint8_t *buf, size_t len)
+{
+    uint32_t ones = 0u;
+    size_t i;
+    for (i = 0u; i < len; ++i) {
+        uint8_t b = buf[i];
+        while (b != 0u) {
+            ones += (uint32_t)(b & 1u);
+            b = (uint8_t)(b >> 1);
+        }
+    }
+    return ones;
+}
+"""
+
+
+def _order(m: Message) -> str:
+    return "le" if m.byte_order == "little" else "be"
+
 
 def _encode_expr(f: Field, value: str) -> str:
     if f.bias:
@@ -205,8 +307,8 @@ def _encode_expr(f: Field, value: str) -> str:
 
 def _pack_field(n: _Names, m: Message, f: Field) -> list[str]:
     v = f"msg->{f.name}"
-    put = f"icd_put_bits(buf, {f.start_bit}u, {f.bits}u, "
-    lines = [f"    /* {f.name}: bits {f.start_bit}..{f.end_bit} */"]
+    put = f"icd_put_bits_{_order(m)}(buf, {f.start_bit}u, {f.bits}u, "
+    lines = [f"    /* {f.name}: {m.field_bits(f)} */"]
     if f.type == "bool":
         return lines + [f"    {put}{v} ? 1u : 0u);"]
     if f.type == "enum":
@@ -228,32 +330,38 @@ def _pack_field(n: _Names, m: Message, f: Field) -> list[str]:
             "    }",
         ]
         raw = f"(int64_t){_encode_expr(f, v)}"
-        if f.is_signed:
-            lines.append(f"    {put}(uint64_t){raw} & icd_mask({f.bits}u));")
-        else:
-            lines.append(f"    {put}(uint64_t){raw});")
-        return lines
-    # unscaled integer
-    tmin, tmax = _c_int_limits(f)
-    lo, hi = int(f.phys_min), int(f.phys_max)
-    conds = []
-    if lo > tmin:
-        conds.append(f"{v} < {lo}")
-    if hi < tmax:
-        conds.append(f"{v} > {hi}{'u' if not f.is_signed else ''}")
-    if conds:
-        lines += [f"    if ({' || '.join(conds)}) {{", f"        return {n.code('ERR_RANGE')};", "    }"]
-    if f.is_signed:
-        lines.append(f"    {put}(uint64_t)(int64_t){v} & icd_mask({f.bits}u));")
     else:
-        lines.append(f"    {put}(uint64_t){v});")
+        tmin, tmax = _c_int_limits(f)
+        lo, hi = int(f.phys_min), int(f.phys_max)
+        conds = []
+        if lo > tmin:
+            conds.append(f"{v} < {lo}")
+        if hi < tmax:
+            conds.append(f"{v} > {hi}{'u' if not f.is_signed else ''}")
+        if conds:
+            lines += [f"    if ({' || '.join(conds)}) {{", f"        return {n.code('ERR_RANGE')};", "    }"]
+        raw = f"(int64_t){v}" if f.is_signed else v
+    if f.is_signed:
+        lines.append(f"    {put}(uint64_t){raw} & icd_mask({f.bits}u));")
+    elif f.type == "bcd":
+        lines.append(f"    {put}icd_bcd_encode((uint64_t){raw}));")
+    else:
+        lines.append(f"    {put}(uint64_t){raw});")
     return lines
+
+
+def _set_status(n: _Names, cond: str, code: str, indent: str = "    ") -> list[str]:
+    return [
+        f"{indent}if (({cond}) && status == {n.code('OK')}) {{",
+        f"{indent}    status = {n.code(code)};",
+        f"{indent}}}",
+    ]
 
 
 def _unpack_field(n: _Names, m: Message, f: Field) -> list[str]:
     v = f"msg->{f.name}"
-    get = f"icd_get_bits(buf, {f.start_bit}u, {f.bits}u)"
-    lines = [f"    /* {f.name}: bits {f.start_bit}..{f.end_bit} */"]
+    get = f"icd_get_bits_{_order(m)}(buf, {f.start_bit}u, {f.bits}u)"
+    lines = [f"    /* {f.name}: {m.field_bits(f)} */"]
     if f.type == "bool":
         return lines + [f"    {v} = ({get} != 0u);"]
     if f.type == "enum":
@@ -272,21 +380,21 @@ def _unpack_field(n: _Names, m: Message, f: Field) -> list[str]:
         return lines
 
     lines.append("    {")
-    if f.is_signed:
+    conds = []
+    if f.type == "bcd":
+        lines += ["        bool bcd_ok = true;",
+                  f"        const uint64_t raw = icd_bcd_decode({get}, {f.bcd_digits}u, &bcd_ok);"]
+        conds.append("!bcd_ok")
+    elif f.is_signed:
         lines.append(f"        const int64_t raw = icd_sign_extend({get}, {f.bits}u);")
     else:
         lines.append(f"        const uint64_t raw = {get};")
-    conds = []
     if f.enc_raw_min > f.raw_min:
         conds.append(f"raw < {_raw_literal(f.enc_raw_min, f.is_signed)}")
-    if f.enc_raw_max < f.raw_max:
+    if f.enc_raw_max < f.raw_max or f.type == "bcd":
         conds.append(f"raw > {_raw_literal(f.enc_raw_max, f.is_signed)}")
     if conds:
-        lines += [
-            f"        if (({' || '.join(conds)}) && status == {n.code('OK')}) {{",
-            f"            status = {n.code('ERR_RANGE')};",
-            "        }",
-        ]
+        lines += _set_status(n, " || ".join(conds), "ERR_RANGE", "        ")
     if f.is_scaled:
         expr = f"(double)raw * {c_double(f.scale)}"
         if f.bias:
@@ -298,10 +406,99 @@ def _unpack_field(n: _Names, m: Message, f: Field) -> list[str]:
     return lines
 
 
+def _pack_function(n: _Names, m: Message) -> list[str]:
+    name, mm, order = n.msg(m), n.msg_macro(m), _order(m)
+    out = [
+        "",
+        f"{n.status} {name}_pack(const {name}_t *msg, uint8_t *buf, size_t len)",
+        "{",
+        "    if (msg == NULL || buf == NULL) {",
+        f"        return {n.code('ERR_NULL')};",
+        "    }",
+        f"    if (len < {mm}_SIZE) {{",
+        f"        return {n.code('ERR_LENGTH')};",
+        "    }",
+        f"    (void)memset(buf, 0, {mm}_SIZE);",
+    ]
+    for c in m.constants:
+        out += [f"    /* {c.name}: {m.bit_label(c.start_bit, c.end_bit)}, {c.description} */",
+                f"    icd_put_bits_{order}(buf, {c.start_bit}u, {c.bits}u, UINT64_C({c.value}));"]
+    for f in m.fields:
+        out += _pack_field(n, m, f)
+    if m.parity_bit is not None:
+        out += [
+            f"    /* parity: {m.bit_label(m.parity_bit, m.parity_bit)}, odd over the whole word */",
+            f"    if ((icd_count_ones(buf, {mm}_SIZE) & 1u) == 0u) {{",
+            f"        icd_put_bits_{order}(buf, {m.parity_bit}u, 1u, 1u);",
+            "    }",
+        ]
+    return out + [f"    return {n.code('OK')};", "}"]
+
+
+def _unpack_function(n: _Names, m: Message) -> list[str]:
+    name, mm, order = n.msg(m), n.msg_macro(m), _order(m)
+    out = [
+        "",
+        f"{n.status} {name}_unpack(const uint8_t *buf, size_t len, {name}_t *msg)",
+        "{",
+        f"    {n.status} status = {n.code('OK')};",
+        "    if (msg == NULL || buf == NULL) {",
+        f"        return {n.code('ERR_NULL')};",
+        "    }",
+        f"    if (len < {mm}_SIZE) {{",
+        f"        return {n.code('ERR_LENGTH')};",
+        "    }",
+    ]
+    if m.parity_bit is not None:
+        out += [f"    /* parity: odd over the whole word */"]
+        out += _set_status(n, f"(icd_count_ones(buf, {mm}_SIZE) & 1u) == 0u", "ERR_PARITY")
+    for c in m.constants:
+        out += [f"    /* {c.name}: {m.bit_label(c.start_bit, c.end_bit)}, {c.description} */"]
+        out += _set_status(n, f"icd_get_bits_{order}(buf, {c.start_bit}u, {c.bits}u) != UINT64_C({c.value})",
+                           "ERR_LABEL")
+    for f in m.fields:
+        out += _unpack_field(n, m, f)
+    return out + ["    return status;", "}"]
+
+
+def _word_functions(n: _Names, m: Message) -> list[str]:
+    name = n.msg(m)
+    return [
+        "",
+        f"{n.status} {name}_pack_word(const {name}_t *msg, uint32_t *word)",
+        "{",
+        "    uint8_t buf[4];",
+        f"    {n.status} status;",
+        "    if (word == NULL) {",
+        f"        return {n.code('ERR_NULL')};",
+        "    }",
+        f"    status = {name}_pack(msg, buf, sizeof buf);",
+        f"    if (status == {n.code('OK')}) {{",
+        "        *word = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) | ((uint32_t)buf[2] << 16) |",
+        "                ((uint32_t)buf[3] << 24);",
+        "    }",
+        "    return status;",
+        "}",
+        "",
+        f"{n.status} {name}_unpack_word(uint32_t word, {name}_t *msg)",
+        "{",
+        "    uint8_t buf[4];",
+        "    buf[0] = (uint8_t)(word & 0xFFu);",
+        "    buf[1] = (uint8_t)((word >> 8) & 0xFFu);",
+        "    buf[2] = (uint8_t)((word >> 16) & 0xFFu);",
+        "    buf[3] = (uint8_t)((word >> 24) & 0xFFu);",
+        f"    return {name}_unpack(buf, sizeof buf, msg);",
+        "}",
+    ]
+
+
 def generate_source(icd: Icd) -> str:
     n = _Names(icd)
-    needs_sign = any(f.is_signed for m in icd.messages for f in m.fields)
-    needs_math = any(f.is_scaled for m in icd.messages for f in m.fields)
+    orders = {m.byte_order for m in icd.messages}
+    needs_sign = _uses(icd, lambda m, f: f.is_signed)
+    needs_math = _uses(icd, lambda m, f: f.is_scaled)
+    needs_bcd = _uses(icd, lambda m, f: f.type == "bcd")
+    needs_parity = any(m.parity_bit is not None for m in icd.messages)
     out = [
         f"/* {icd.name}.c - generated by icdgen {__version__} from {icd.source}",
         f" * ICD '{icd.name}' version {icd.version}. DO NOT EDIT: regenerate instead. */",
@@ -310,40 +507,23 @@ def generate_source(icd: Icd) -> str:
     ]
     if needs_math:
         out.append("#include <math.h>")
-    out += ["#include <string.h>", "", _HELPERS.rstrip("\n")]
+    out += ["#include <string.h>"]
+    if needs_sign:
+        out += ["", _MASK.rstrip("\n")]
+    if "big" in orders:
+        out.append(_BIG_ENDIAN.rstrip("\n"))
+    if "little" in orders:
+        out.append(_LITTLE_ENDIAN.rstrip("\n"))
     if needs_sign:
         out.append(_SIGN_EXTEND.rstrip("\n"))
+    if needs_bcd:
+        out.append(_BCD.rstrip("\n"))
+    if needs_parity:
+        out.append(_PARITY.rstrip("\n"))
     for m in icd.messages:
-        name, mm = n.msg(m), n.msg_macro(m)
-        out += [
-            "",
-            f"{n.status} {name}_pack(const {name}_t *msg, uint8_t *buf, size_t len)",
-            "{",
-            "    if (msg == NULL || buf == NULL) {",
-            f"        return {n.code('ERR_NULL')};",
-            "    }",
-            f"    if (len < {mm}_SIZE) {{",
-            f"        return {n.code('ERR_LENGTH')};",
-            "    }",
-            f"    (void)memset(buf, 0, {mm}_SIZE);",
-        ]
-        for f in m.fields:
-            out += _pack_field(n, m, f)
-        out += [f"    return {n.code('OK')};", "}"]
-        out += [
-            "",
-            f"{n.status} {name}_unpack(const uint8_t *buf, size_t len, {name}_t *msg)",
-            "{",
-            f"    {n.status} status = {n.code('OK')};",
-            "    if (msg == NULL || buf == NULL) {",
-            f"        return {n.code('ERR_NULL')};",
-            "    }",
-            f"    if (len < {mm}_SIZE) {{",
-            f"        return {n.code('ERR_LENGTH')};",
-            "    }",
-        ]
-        for f in m.fields:
-            out += _unpack_field(n, m, f)
-        out += ["    return status;", "}"]
+        out += _pack_function(n, m)
+        out += _unpack_function(n, m)
+        if m.is_arinc429:
+            out += _word_functions(n, m)
     out.append("")
     return "\n".join(out)

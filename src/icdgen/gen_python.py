@@ -31,6 +31,9 @@ def _default(m: Message, f: Field) -> str:
     if f.type == "bool":
         return "False"
     if f.type == "enum":
+        if f.role == "ssm":
+            normal = next((k for k in f.values if k in ("NORMAL_OPERATION", "PLUS")), next(iter(f.values)))
+            return f"{_enum_class(m, f)}.{normal}"
         return f"{_enum_class(m, f)}.{next(iter(f.values)).upper()}"
     value = min(max(0, f.phys_min), f.phys_max)
     return _py_float(value) if f.is_scaled else str(int(value))
@@ -53,11 +56,19 @@ ICD_NAME = "{name}"
 ICD_VERSION = "{icd_version}"
 
 
-class IcdRangeError(ValueError):
-    """A value is outside its declared range or is not a declared enumerator."""
+class IcdValueError(ValueError):
+    """Base class for every value or frame problem reported by this module."""
 
 
-def _put_bits(buf: bytearray, start: int, length: int, value: int) -> None:
+class IcdRangeError(IcdValueError):
+    """A value is outside its declared range, not a declared enumerator, or not valid BCD."""
+
+
+class IcdFrameError(IcdValueError):
+    """The frame itself is wrong: ARINC 429 label/SDI mismatch or parity error."""
+
+
+def _put_bits_be(buf: bytearray, start: int, length: int, value: int) -> None:
     value &= (1 << length) - 1
     for i in range(length):
         bit = start + i
@@ -68,7 +79,7 @@ def _put_bits(buf: bytearray, start: int, length: int, value: int) -> None:
             buf[bit >> 3] &= ~mask & 0xFF
 
 
-def _get_bits(buf: bytes, start: int, length: int) -> int:
+def _get_bits_be(buf: bytes, start: int, length: int) -> int:
     value = 0
     for i in range(length):
         bit = start + i
@@ -76,15 +87,60 @@ def _get_bits(buf: bytes, start: int, length: int) -> int:
     return value
 
 
+def _put_bits_le(buf: bytearray, start: int, length: int, value: int) -> None:
+    value &= (1 << length) - 1
+    for i in range(length):
+        bit = start + i
+        mask = 1 << (bit & 7)
+        if (value >> i) & 1:
+            buf[bit >> 3] |= mask
+        else:
+            buf[bit >> 3] &= ~mask & 0xFF
+
+
+def _get_bits_le(buf: bytes, start: int, length: int) -> int:
+    value = 0
+    for i in reversed(range(length)):
+        bit = start + i
+        value = (value << 1) | ((buf[bit >> 3] >> (bit & 7)) & 1)
+    return value
+
+
 def _sign_extend(raw: int, length: int) -> int:
     return raw - (1 << length) if raw >> (length - 1) & 1 else raw
+
+
+def _bcd_encode(n: int) -> int:
+    raw, shift = 0, 0
+    while n:
+        raw |= (n % 10) << shift
+        n //= 10
+        shift += 4
+    return raw
+
+
+def _bcd_decode(raw: int, digits: int) -> tuple[int, bool]:
+    n, ok = 0, True
+    for i in range(digits):
+        digit = (raw >> (4 * i)) & 0xF
+        ok = ok and digit <= 9
+        n += digit * 10**i
+    return n, ok
+
+
+def _odd_parity_ok(buf: bytes) -> bool:
+    return sum(bin(b).count("1") for b in buf) % 2 == 1
 '''
+
+
+def _order(m: Message) -> str:
+    return "le" if m.byte_order == "little" else "be"
 
 
 def _pack_lines(m: Message, f: Field) -> list[str]:
     v = f"self.{f.name}"
-    put = f"_put_bits(buf, {f.start_bit}, {f.bits}, "
-    lines = [f"        # {f.name}: bits {f.start_bit}..{f.end_bit}"]
+    put = f"_put_bits_{_order(m)}(buf, {f.start_bit}, {f.bits}, "
+    lines = [f"        # {f.name}: {m.field_bits(f)}"]
     if f.type == "bool":
         return lines + [f"        {put}1 if {v} else 0)"]
     if f.type == "enum":
@@ -110,12 +166,14 @@ def _pack_lines(m: Message, f: Field) -> list[str]:
             raw = f"math.floor({v} / {_py_float(f.scale)} + 0.5)"
     else:
         raw = f"int({v})"
+    if f.type == "bcd":
+        raw = f"_bcd_encode({raw})"
     return lines + [f"        {put}{raw})"]
 
 
 def _unpack_lines(m: Message, f: Field) -> list[str]:
-    get = f"_get_bits(data, {f.start_bit}, {f.bits})"
-    lines = [f"        # {f.name}: bits {f.start_bit}..{f.end_bit}"]
+    get = f"_get_bits_{_order(m)}(data, {f.start_bit}, {f.bits})"
+    lines = [f"        # {f.name}: {m.field_bits(f)}"]
     if f.type == "bool":
         return lines + [f"        {f.name} = {get} != 0"]
     if f.type == "enum":
@@ -129,19 +187,23 @@ def _unpack_lines(m: Message, f: Field) -> list[str]:
             "        else:",
             f"            {f.name} = raw  # type: ignore[assignment]",
         ]
-    if f.is_signed:
+    conds = []
+    if f.type == "bcd":
+        lines.append(f"        raw, bcd_ok = _bcd_decode({get}, {f.bcd_digits})")
+        conds.append("not bcd_ok")
+    elif f.is_signed:
         lines.append(f"        raw = _sign_extend({get}, {f.bits})")
     else:
         lines.append(f"        raw = {get}")
-    conds = []
     if f.enc_raw_min > f.raw_min:
         conds.append(f"raw < {f.enc_raw_min}")
-    if f.enc_raw_max < f.raw_max:
+    if f.enc_raw_max < f.raw_max or f.type == "bcd":
         conds.append(f"raw > {f.enc_raw_max}")
     if conds:
         lines += [
             f"        if strict and ({' or '.join(conds)}):",
-            f"            raise IcdRangeError(f\"{m.name}.{f.name}: raw {{raw}} outside the declared range\")",
+            f"            raise IcdRangeError(f\"{m.name}.{f.name}: raw {{raw}} outside the declared range "
+            f"or not valid\")",
         ]
     if f.is_scaled:
         expr = f"raw * {_py_float(f.scale)}"
@@ -157,51 +219,97 @@ def _doc(text: str) -> str:
     return text.replace('"""', "'''").replace("\\", "\\\\")
 
 
+def _message_class(m: Message) -> list[str]:
+    cls = camel(m.name)
+    order = _order(m)
+    out: list[str] = []
+    for f in m.fields:
+        if f.type != "enum":
+            continue
+        out += ["", f"class {_enum_class(m, f)}(IntEnum):"]
+        out += [f"    {vname.upper()} = {value}" for vname, value in f.values.items()]
+        out.append("")
+    doc = m.description or m.name
+    if m.is_arinc429:
+        sdi = f"SDI {m.sdi}" if isinstance(m.sdi, int) else f"SDI as {m.sdi}"
+        doc += f"\n\n    ARINC 429 label {m.label_octal} (octal), {sdi}, SSM {m.ssm_type.upper()}, odd parity.\n    "
+    elif m.byte_order == "little":
+        doc += " (little-endian bit layout)"
+    out += [
+        "",
+        "@dataclass",
+        f"class {cls}:",
+        f'    """{_doc(doc)}"""',
+        "",
+        f"    ID: ClassVar[int] = 0x{m.id:X}",
+        f"    SIZE: ClassVar[int] = {m.size}",
+    ]
+    if m.is_arinc429:
+        out.append(f"    LABEL: ClassVar[int] = 0o{m.label_octal}")
+    out.append("")
+    for f in m.fields:
+        comment = f"  # [{f.unit}]" if f.unit and f.unit != "-" else ""
+        out.append(f"    {f.name}: {_py_type(m, f)} = {_default(m, f)}{comment}")
+    out += [
+        "",
+        "    def pack(self) -> bytes:",
+        '        """Encode to bytes. Raises IcdRangeError for out-of-range values."""',
+        f"        buf = bytearray({m.size})",
+    ]
+    for c in m.constants:
+        out += [f"        # {c.name}: {m.bit_label(c.start_bit, c.end_bit)}, {c.description}",
+                f"        _put_bits_{order}(buf, {c.start_bit}, {c.bits}, {c.value})"]
+    for f in m.fields:
+        out += _pack_lines(m, f)
+    if m.parity_bit is not None:
+        out += [
+            f"        # parity: {m.bit_label(m.parity_bit, m.parity_bit)}, odd over the whole word",
+            "        if not _odd_parity_ok(buf):",
+            f"            _put_bits_{order}(buf, {m.parity_bit}, 1, 1)",
+        ]
+    out += [
+        "        return bytes(buf)",
+        "",
+        "    @classmethod",
+        f"    def unpack(cls, data: bytes, strict: bool = True) -> {cls}:",
+        '        """Decode bytes. With strict=False, invalid values are returned as-is."""',
+        "        if len(data) < cls.SIZE:",
+        f"            raise ValueError(f\"{cls}: need {{cls.SIZE}} bytes, got {{len(data)}}\")",
+    ]
+    if m.parity_bit is not None:
+        out += [
+            "        if strict and not _odd_parity_ok(data[:cls.SIZE]):",
+            f"            raise IcdFrameError(\"{m.name}: parity error\")",
+        ]
+    for c in m.constants:
+        out += [
+            f"        if strict and _get_bits_{order}(data, {c.start_bit}, {c.bits}) != {c.value}:",
+            f"            raise IcdFrameError(\"{m.name}: {c.name} does not match ({c.description})\")",
+        ]
+    for f in m.fields:
+        out += _unpack_lines(m, f)
+    out.append(f"        return cls({', '.join(f'{f.name}={f.name}' for f in m.fields)})")
+    if m.is_arinc429:
+        out += [
+            "",
+            "    def to_word(self) -> int:",
+            '        """Encode as a 32-bit ARINC 429 word (ARINC bit n = bit n-1)."""',
+            '        return int.from_bytes(self.pack(), "little")',
+            "",
+            "    @classmethod",
+            f"    def from_word(cls, word: int, strict: bool = True) -> {cls}:",
+            '        """Decode a 32-bit ARINC 429 word."""',
+            '        return cls.unpack((word & 0xFFFFFFFF).to_bytes(4, "little"), strict)',
+        ]
+    out.append("")
+    return out
+
+
 def generate_python(icd: Icd) -> str:
     out = [_HEADER.format(name=icd.name, version=__version__, source=icd.source,
                           icd_version=icd.version)]
     for m in icd.messages:
-        cls = camel(m.name)
-        for f in m.fields:
-            if f.type != "enum":
-                continue
-            out += ["", f"class {_enum_class(m, f)}(IntEnum):"]
-            out += [f"    {vname.upper()} = {value}" for vname, value in f.values.items()]
-            out.append("")
-        out += [
-            "",
-            "@dataclass",
-            f"class {cls}:",
-            f'    """{_doc(m.description or m.name)}"""',
-            "",
-            f"    ID: ClassVar[int] = 0x{m.id:X}",
-            f"    SIZE: ClassVar[int] = {m.size}",
-            "",
-        ]
-        for f in m.fields:
-            comment = f"  # [{f.unit}]" if f.unit and f.unit != "-" else ""
-            out.append(f"    {f.name}: {_py_type(m, f)} = {_default(m, f)}{comment}")
-        out += [
-            "",
-            "    def pack(self) -> bytes:",
-            '        """Encode to bytes. Raises IcdRangeError for out-of-range values."""',
-            f"        buf = bytearray({m.size})",
-        ]
-        for f in m.fields:
-            out += _pack_lines(m, f)
-        out += [
-            "        return bytes(buf)",
-            "",
-            "    @classmethod",
-            f"    def unpack(cls, data: bytes, strict: bool = True) -> {cls}:",
-            '        """Decode bytes. With strict=False, out-of-range values are returned as-is."""',
-            "        if len(data) < cls.SIZE:",
-            f"            raise ValueError(f\"{cls}: need {{cls.SIZE}} bytes, got {{len(data)}}\")",
-        ]
-        for f in m.fields:
-            out += _unpack_lines(m, f)
-        out.append(f"        return cls({', '.join(f'{f.name}={f.name}' for f in m.fields)})")
-        out.append("")
+        out += _message_class(m)
     out += [
         "",
         "MESSAGES = {",

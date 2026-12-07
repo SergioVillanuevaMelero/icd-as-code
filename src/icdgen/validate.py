@@ -10,7 +10,7 @@ import math
 import re
 from dataclasses import dataclass
 
-from .model import MAX_SCALED_BITS, Field, Icd, Message
+from .model import MAX_BCD_BITS, MAX_SCALED_BITS, Field, Icd, Message
 from .naming import is_identifier, is_reserved, snake
 
 DIMENSIONLESS = "-"
@@ -67,7 +67,32 @@ def validate(icd: Icd) -> list[Issue]:
         seen_ids[msg.id] = msg.name
         if msg.size < 1:
             err("V003", where, "size must be at least 1 byte")
+        if msg.is_arinc429:
+            issues.extend(_validate_arinc(msg))
         issues.extend(_validate_fields(msg))
+
+    # V011 - ARINC 429 words that a receiver could not tell apart
+    arinc = [m for m in icd.messages if m.is_arinc429 and m.label is not None]
+    for i, a in enumerate(arinc):
+        for b in arinc[i + 1:]:
+            if a.label != b.label:
+                continue
+            if isinstance(a.sdi, int) and isinstance(b.sdi, int) and a.sdi != b.sdi:
+                continue
+            err("V011", _loc(b), f"label {b.label_octal} is also used by '{a.name}'; give both "
+                                 "messages different fixed SDI values (sdi: 0..3) to tell them apart")
+    return issues
+
+
+def _validate_arinc(msg: Message) -> list[Issue]:
+    issues: list[Issue] = []
+    where = _loc(msg)
+    if not 0 <= (msg.label or 0) <= 0o377:
+        issues.append(Issue("V012", "error", where, f"label {msg.label_octal} is outside 000..377 (octal)"))
+    if msg.size != 4:
+        issues.append(Issue("V012", "error", where, "ARINC 429 words are 4 bytes; remove 'size'"))
+    if isinstance(msg.sdi, int) and not 0 <= msg.sdi <= 3:
+        issues.append(Issue("V012", "error", where, f"fixed SDI must be 0..3, got {msg.sdi}"))
     return issues
 
 
@@ -79,7 +104,14 @@ def _validate_fields(msg: Message) -> list[Issue]:
 
     seen: set[str] = set()
     occupied: dict[int, str] = {}
-    for f in msg.fields:
+    for c in msg.constants:
+        for b in range(c.start_bit, c.end_bit + 1):
+            occupied[b] = c.name
+    if msg.parity_bit is not None:
+        occupied[msg.parity_bit] = "parity"
+    # Profile-defined fields (ARINC SDI/SSM) claim their bits first, so that an overlap
+    # is reported on the user's field.
+    for f in sorted(msg.fields, key=lambda fld: fld.role == "data"):
         where = _loc(msg, f)
 
         # V001 / V002 - identifiers
@@ -97,12 +129,15 @@ def _validate_fields(msg: Message) -> list[Issue]:
             err("V003", where, "bool fields must be exactly 1 bit")
         if f.type == "enum" and f.bits > 31:
             err("V003", where, "enum fields are limited to 31 bits (C enums are int)")
+        if f.type == "bcd" and f.bits > MAX_BCD_BITS:
+            err("V003", where, f"bcd fields are limited to {MAX_BCD_BITS} bits (13 digits)")
+            continue
         if f.start_bit < 0:
             err("V003", where, "start_bit must be >= 0")
             continue
         if msg.size >= 1 and f.end_bit >= msg.size_bits:
             err("V003", where,
-                f"bits {f.start_bit}..{f.end_bit} exceed the message size of {msg.size} bytes "
+                f"{msg.field_bits(f)} exceed the message size of {msg.size} bytes "
                 f"({msg.size_bits} bits)")
 
         # V004 - overlaps

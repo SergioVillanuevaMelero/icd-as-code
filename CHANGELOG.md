@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.3.0] — 2026-12-07
+
+### Added
+- **ARINC 429 profile** (`profile: arinc429`): label (octal, bit-reversed by default), SDI as a
+  field / fixed value / data bits, SSM enum for BNR, BCD or discrete words, odd parity.
+  Fields can be placed with ARINC bit numbers (`arinc_bits: [13, 29]`).
+  - C: `_pack_word` / `_unpack_word`, new status codes `ERR_LABEL` and `ERR_PARITY`.
+  - Python: `to_word()` / `from_word()`, `IcdFrameError` (and the common base `IcdValueError`).
+  - Docs: word layout table with ARINC bit numbers.
+- **Little-endian layouts** (`byte_order: little`, Intel / CAN DBC convention).
+- **BCD fields** (`type: bcd`), with invalid-digit detection on decode.
+- Validation rules V011 (ambiguous ARINC labels) and V012 (ARINC word rules).
+- `icdgen diff` reports byte order, profile, label, SDI and SSM type changes.
+- Example ICDs `demo_a429.yaml` and `demo_can.yaml`; round-trip and fuzz tests now cover
+  every message of every example.
+
 ## [0.2.0] — 2026-12-05
 
 ### Added

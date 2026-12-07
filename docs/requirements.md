@@ -27,6 +27,8 @@ linked back to the rule that raised it.
 | REQ-VAL-008 | V008 | Enumerator values shall be unique and fit in the field width. | `test_v008_enum_problems` |
 | REQ-VAL-009 | V009 | Message IDs shall be unique and non-negative. | `test_v009_duplicate_message_id` |
 | REQ-VAL-010 | V010 | Scale shall be finite and > 0; scaled fields shall not exceed 53 bits. | `test_v010_bad_scale` |
+| REQ-VAL-012 | V011 | ARINC 429 words sharing a label shall have fixed, distinct SDIs. | `test_v011_ambiguous_labels` |
+| REQ-VAL-013 | V012 | ARINC 429 labels shall be 000–377 octal, words 4 bytes, fixed SDIs 0–3. | `test_v012_arinc_rules` |
 | REQ-VAL-011 | — | Code generation shall be refused for an ICD with validation errors. | `test_cli_validate_reports_errors` |
 
 ## Code generation
@@ -51,3 +53,16 @@ linked back to the rule that raised it.
 | REQ-DIFF-005 | A field added only in bits that were spare in the old revision shall be classified as compatible. | `diff._diff_fields` | `test_field_added_in_spare_bits_is_compatible`, `test_field_moved_into_used_bits_is_wire_breaking` |
 | REQ-DIFF-006 | The tool shall work out the required semantic-version bump and, on request, fail when the declared bump is smaller. | `DiffResult.version_note`, `--check-version` | `test_version_bump_check`, `test_cli_fail_on_and_check_version` |
 | REQ-DIFF-007 | Reports shall be available as text and Markdown; either input may be a git `REF:PATH`. | `diff.format_*`, `cli.load_spec` | `test_committed_example_report_is_up_to_date`, `test_git_ref_input` |
+
+## Bus formats
+
+| ID | Requirement | Implementation | Verification |
+|---|---|---|---|
+| REQ-LE-001 | Messages may use a little-endian (Intel) layout: start bit = field LSB, bit 0 = LSB of byte 0, values stored LSB first. | `model`, `gen_c`, `gen_python` | `test_little_endian_known_vector`, `test_little_endian_field_spanning_bytes` |
+| REQ-BCD-001 | Fields may be binary-coded decimal; invalid digits shall be reported on decode. | `bcd` helpers in both generators | `test_bcd_word_known_vector`, `test_bcd_max`, `test_random_bytes_decode_identically` |
+| REQ-A429-001 | `profile: arinc429` shall describe a 32-bit word with the label in bits 1–8, bit-reversed by default (bit 1 = label MSB). | `model._apply_arinc_profile` | `test_label_is_bit_reversed_in_bits_1_to_8`, `test_bnr_word_known_vector` |
+| REQ-A429-002 | The SDI shall be a field, a fixed value checked on decode, or free for data. | `model`, generators | `test_fixed_sdi_is_written_and_checked`, `test_arinc_fields_default_to_bit_11_and_sdi_data_frees_bits_9_10` |
+| REQ-A429-003 | The SSM shall be an enum whose values follow the BNR, BCD or discrete convention. | `model.SSM_VALUES` | `test_bnr_word_known_vector`, `test_bcd_word_known_vector` |
+| REQ-A429-004 | Bit 32 shall carry odd parity, set on encode and checked on decode. | generators | `test_wrong_label_and_bad_parity_are_rejected` |
+| REQ-A429-005 | Generated code shall offer 32-bit word APIs (ARINC bit n = bit n-1). | `_pack_word`, `to_word` | `test_word_api_in_c`, `test_bnr_word_known_vector` |
+| REQ-A429-006 | Data fields shall not overlap label, SDI, SSM or parity bits. | `validate._validate_fields` | `test_v004_data_cannot_overlap_label_ssm_or_parity` |
